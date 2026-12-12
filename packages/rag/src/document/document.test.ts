@@ -3488,6 +3488,29 @@ Book flights through the travel portal.`;
         });
     });
 
+    it.each([true, false])(
+      'keeps table rows and fenced code in line mode with stripHeaders=%s (#33144)',
+      async stripHeaders => {
+        const table = ['| Tier | Price |', '| --- | --- |', '| Pro | $20 |'];
+        const code = ['~~~sh', '# Look up the price', 'plans | grep Pro', '~~~'];
+        const body = [...table, '', 'Monthly | Annual', 'Choose a billing cycle.', ...code];
+        const chunks = await MDocument.fromMarkdown(['# Pricing', ...body].join('\n')).chunk({
+          strategy: 'markdown',
+          headers: [['#', 'section']],
+          returnEachLine: true,
+          stripHeaders,
+        });
+
+        expect(chunks.map(chunk => chunk.text)).toEqual([
+          ...(stripHeaders ? [] : ['# Pricing']),
+          ...body.filter(Boolean),
+        ]);
+        for (const chunk of chunks) {
+          expect(chunk.metadata.section).toBe('Pricing');
+        }
+      },
+    );
+
     it('should handle stripHeaders option', async () => {
       const text = `# Title
 

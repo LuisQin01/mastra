@@ -190,17 +190,9 @@ export class MarkdownHeaderTransformer {
           inTable = false;
         }
 
-        if (strippedLine || this.returnEachLine) {
+        // Let aggregateLinesToChunks split the whole block, including buffered table rows and fenced code.
+        if (strippedLine) {
           currentContent.push(line);
-
-          if (this.returnEachLine) {
-            // In returnEachLine mode, flush each non-header line immediately
-            linesWithMetadata.push({
-              content: line,
-              metadata: { ...currentMetadata },
-            });
-            currentContent = [];
-          }
         } else if (currentContent.length > 0) {
           linesWithMetadata.push({
             content: currentContent.join('\n'),
