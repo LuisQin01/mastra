@@ -1,12 +1,12 @@
-import { parse } from 'node-html-better-parser';
+import type { HTMLElement } from 'node-html-better-parser';
+import { NodeType, parse } from 'node-html-better-parser';
 import { Document } from '../schema';
 import type { HTMLChunkOptions } from '../types';
 
 import { RecursiveCharacterTransformer } from './character';
 
 interface ElementType {
-  url: string;
-  xpath: string;
+  xpath?: string;
   content: string;
   metadata: Record<string, string>;
 }
@@ -60,16 +60,66 @@ const BLOCK_TAGS = new Set([
   'ul',
 ]);
 
-// element.text already includes all descendant text, so build element text only from children.
-function extractText(node: any): string {
-  if (!node) return '';
-  if (!node.tagName) return node.text || '';
+function splitHtmlByHeaders(
+  text: string,
+  headerMapping: Record<string, string>,
+  mode: 'headers' | 'sections',
+): ElementType[] {
+  // The parser treats a doctype as text. Remove it before entities in visible text are decoded.
+  const root = parse(text.replace(/^\s*<!doctype\s+html\b[^>]*>/i, ''));
+  const headers = new Set(root.querySelectorAll(Object.keys(headerMapping).join(',')));
+  if (!headers.size) return [];
 
-  let content = '';
-  for (const child of node.childNodes ?? []) {
-    content += extractText(child);
+  const elements: ElementType[] = [];
+  let current: ElementType = { content: '', metadata: {} };
+
+  function flush() {
+    current.content = current.content.replace(/\s+/g, ' ').trim();
+    // Keep empty headings, but don't create a chunk for whitespace before the first one.
+    if (current.xpath || current.content) elements.push(current);
   }
-  return BLOCK_TAGS.has(node.tagName.toLowerCase()) ? ' ' + content + ' ' : content;
+
+  // The active heading survives the end of its container. Count siblings locally
+  // so each heading gets its XPath without scanning its ancestors' children again.
+  function visit(parent: HTMLElement, parentPath: string) {
+    const indices = new Map<string, number>();
+    for (const node of parent.childNodes) {
+      if (node.nodeType === NodeType.TEXT_NODE) {
+        current.content += node.text;
+        continue;
+      }
+      if (node.nodeType !== NodeType.ELEMENT_NODE) continue;
+
+      const tag = node.tagName.toLowerCase();
+      if (tag === 'head' || tag === 'script' || tag === 'style') continue;
+
+      const index = (indices.get(tag) ?? 0) + 1;
+      indices.set(tag, index);
+      const xpath = `${parentPath}/${tag}[${index}]`;
+      if (headers.has(node)) {
+        flush();
+        current = {
+          content: '',
+          metadata: { [headerMapping[tag]!]: mode === 'sections' ? node.text.trim() : node.text },
+          xpath,
+        };
+        continue;
+      }
+
+      const block = BLOCK_TAGS.has(tag);
+      if (block) current.content += ' ';
+      visit(node, xpath);
+      if (block) current.content += ' ';
+    }
+  }
+
+  visit(root, '');
+  if (current.xpath) flush();
+  return elements;
+}
+
+function toDocument({ content, metadata, xpath }: ElementType): Document {
+  return new Document({ text: content, metadata: xpath ? { ...metadata, xpath } : metadata });
 }
 
 export class HTMLHeaderTransformer {
@@ -82,90 +132,8 @@ export class HTMLHeaderTransformer {
   }
 
   splitText({ text }: { text: string }): Document[] {
-    const root = parse(text);
-
-    const headerFilter = this.headersToSplitOn.map(([header]) => header);
-    const headerMapping = Object.fromEntries(this.headersToSplitOn);
-
-    const elements: ElementType[] = [];
-    const headers = root.querySelectorAll(headerFilter.join(','));
-
-    headers.forEach(header => {
-      let content = '';
-      const parentNode = header.parentNode;
-
-      if (parentNode && parentNode.childNodes) {
-        let foundHeader = false;
-        for (const node of parentNode.childNodes) {
-          // Start collecting content after we find our header
-          if (node === header) {
-            foundHeader = true;
-            continue;
-          }
-
-          // If we found our header and hit another header, stop
-          // @ts-expect-error - node.tagName is not defined on type Node
-          if (foundHeader && node.tagName && headerFilter.includes(node.tagName.toLowerCase())) {
-            break;
-          }
-
-          // Collect content between headers
-          if (foundHeader) {
-            content += this.getTextContent(node) + ' ';
-          }
-        }
-      }
-
-      elements.push({
-        url: text,
-        xpath: this.getXPath(header),
-        content: content.trim(),
-        metadata: {
-          [headerMapping?.[header.tagName.toLowerCase()]!]: header.text || '',
-        },
-      });
-    });
-
-    return this.returnEachElement
-      ? elements.map(
-          el =>
-            new Document({
-              text: el.content,
-              metadata: { ...el.metadata, xpath: el.xpath },
-            }),
-        )
-      : this.aggregateElementsToChunks(elements);
-  }
-
-  private getXPath(element: any): string {
-    if (!element) return '';
-
-    const parts: string[] = [];
-    let current = element;
-
-    while (current && current.tagName) {
-      let index = 1;
-      const parent = current.parentNode;
-
-      if (parent && parent.childNodes) {
-        // Count preceding siblings with same tag
-        for (const sibling of parent.childNodes) {
-          if (sibling === current) break;
-          if (sibling.tagName === current.tagName) {
-            index++;
-          }
-        }
-      }
-
-      parts.unshift(`${current.tagName.toLowerCase()}[${index}]`);
-      current = current.parentNode;
-    }
-
-    return '/' + parts.join('/');
-  }
-
-  private getTextContent(element: any): string {
-    return extractText(element).replace(/\s+/g, ' ').trim();
+    const elements = splitHtmlByHeaders(text, Object.fromEntries(this.headersToSplitOn), 'headers');
+    return this.returnEachElement ? elements.map(toDocument) : this.aggregateElementsToChunks(elements);
   }
 
   private aggregateElementsToChunks(elements: ElementType[]): Document[] {
@@ -184,13 +152,7 @@ export class HTMLHeaderTransformer {
       }
     }
 
-    return aggregatedChunks.map(
-      chunk =>
-        new Document({
-          text: chunk.content,
-          metadata: { ...chunk.metadata, xpath: chunk.xpath },
-        }),
-    );
+    return aggregatedChunks.map(toDocument);
   }
 
   createDocuments(texts: string[], metadatas?: Record<string, any>[]): Document[] {
@@ -246,107 +208,7 @@ export class HTMLSectionTransformer {
   }
 
   splitText(text: string): Document[] {
-    const sections = this.splitHtmlByHeaders(text);
-
-    return sections.map(
-      section =>
-        new Document({
-          text: section.content,
-          metadata: {
-            [this.headersToSplitOn[section.tagName.toLowerCase()]!]: section.header,
-            xpath: section.xpath,
-          },
-        }),
-    );
-  }
-
-  private getXPath(element: any): string {
-    const parts: string[] = [];
-    let current = element;
-
-    while (current && current.nodeType === 1) {
-      let index = 1;
-      let sibling = current.previousSibling;
-
-      while (sibling) {
-        if (sibling.nodeType === 1 && sibling.tagName === current.tagName) {
-          index++;
-        }
-        sibling = sibling.previousSibling;
-      }
-
-      if (current.tagName) {
-        parts.unshift(`${current.tagName.toLowerCase()}[${index}]`);
-      }
-      current = current.parentNode;
-    }
-
-    return '/' + parts.join('/');
-  }
-
-  private getTextContent(element: any): string {
-    return extractText(element).replace(/\s+/g, ' ').trim();
-  }
-
-  private splitHtmlByHeaders(htmlDoc: string): Array<{
-    header: string;
-    content: string;
-    tagName: string;
-    xpath: string;
-  }> {
-    const sections: Array<{
-      header: string;
-      content: string;
-      tagName: string;
-      xpath: string;
-    }> = [];
-
-    const root = parse(htmlDoc);
-    const headers = Object.keys(this.headersToSplitOn);
-    const headerElements = root.querySelectorAll(headers.join(','));
-
-    headerElements.forEach(headerElement => {
-      const header = headerElement.text?.trim() || '';
-      const tagName = headerElement.tagName;
-      const xpath = this.getXPath(headerElement);
-      let content = '';
-
-      // Use parentNode.childNodes approach (same as HTMLHeaderTransformer)
-      // This is more reliable than nextElementSibling which isn't supported
-      const parentNode = headerElement.parentNode;
-
-      if (parentNode && parentNode.childNodes) {
-        let foundHeader = false;
-        for (const node of parentNode.childNodes) {
-          // Start collecting content after we find our header
-          if (node === headerElement) {
-            foundHeader = true;
-            continue;
-          }
-
-          // If we found our header and hit another header, stop
-          // @ts-expect-error - node.tagName is not defined on type Node
-          if (foundHeader && node.tagName && headers.includes(node.tagName.toLowerCase())) {
-            break;
-          }
-
-          // Collect content between headers
-          if (foundHeader) {
-            content += this.getTextContent(node) + ' ';
-          }
-        }
-      }
-
-      content = content.trim();
-      sections.push({
-        header,
-        content,
-        tagName,
-        xpath,
-      });
-    });
-
-    return sections;
+    return splitHtmlByHeaders(text, this.headersToSplitOn, 'sections').map(toDocument);
   }
 
   async splitDocuments(documents: Document[]): Promise<Document[]> {
